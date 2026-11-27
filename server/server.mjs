@@ -1172,7 +1172,23 @@ export async function sendDispatchEmail({
 
     if (!res.ok) {
       const errText = await res.text();
-      throw new Error(`Resend delivery failed (HTTP ${res.status}): ${errText}`);
+      let detail = errText;
+      try {
+        const j = JSON.parse(errText);
+        detail = j.message || errText;
+      } catch {}
+
+      if (res.status === 401) {
+        throw new Error(
+          'Resend API key is invalid or expired. Please update RESEND_API_KEY in your Render dashboard (https://resend.com/api-keys) or configure Zoho Mail SMTP.'
+        );
+      }
+      if (res.status === 403) {
+        throw new Error(
+          `Resend domain authorization required for '${fromAddress}'. To fix: set EMAIL_FROM=onboarding@resend.dev in Render, or verify your domain in Resend, or configure Zoho Mail SMTP.`
+        );
+      }
+      throw new Error(`Resend delivery failed (HTTP ${res.status}): ${detail}`);
     }
 
     const resJson = await res.json();
