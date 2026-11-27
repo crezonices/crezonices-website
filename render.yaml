@@ -22,5 +22,19 @@ services:
         sync: false
       - key: FIREBASE_SERVICE_ACCOUNT_KEY
         sync: false
+      - key: CONTACT_RECIPIENT_EMAIL
+        value: hello@crezonices.in
+      - key: EMAIL_FROM
+        sync: false
       - key: RESEND_API_KEY
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_SECURE
         sync: false

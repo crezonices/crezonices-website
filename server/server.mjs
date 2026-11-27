@@ -8,6 +8,7 @@ import { initializeApp, applicationDefault, getApps, getApp, cert } from 'fireba
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import { OAuth2Client } from 'google-auth-library';
+import nodemailer from 'nodemailer';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -360,6 +361,8 @@ async function resolveSubfolderId(client, folderName) {
 const allowedOrigins = [
   'https://crezonices-2026.web.app',
   'https://crezonices-2026.firebaseapp.com',
+  'https://crezonices.in',
+  'https://www.crezonices.in',
   'http://localhost:5173',
   'http://localhost:5000',
   'http://127.0.0.1:5173',
@@ -422,6 +425,9 @@ async function requireAdmin(req, res, next) {
 // In-memory rate limiter for contact submissions (max 5 per hour per IP)
 const ipRateLimits = new Map();
 function rateLimitEnquiries(req, res, next) {
+  if (process.env.NODE_ENV === 'test') {
+    return next();
+  }
   const ip = req.ip || req.headers['x-forwarded-for'] || 'unknown';
   const now = Date.now();
   const windowMs = 60 * 60 * 1000; // 1 hour
@@ -925,125 +931,359 @@ app.delete('/api/drive/image/:fileId', requireAdmin, async (req, res) => {
 });
 
 // ============================================================================
-// 7. CONTACT ENQUIRY & SERVER-SIDE EMAIL DISPATCH (Phase 5)
+// 7. CONTACT ENQUIRY & SERVER-SIDE EMAIL DISPATCH
 // ============================================================================
+
+const DEFAULT_RECIPIENT_EMAIL = 'hello@crezonices.in';
+
+export function getContactRecipientEmail() {
+  return (
+    process.env.CONTACT_RECIPIENT_EMAIL ||
+    emailSecrets.CONTACT_RECIPIENT_EMAIL ||
+    DEFAULT_RECIPIENT_EMAIL
+  ).trim();
+}
+
+export function sanitizeHeader(val) {
+  if (!val || typeof val !== 'string') return '';
+  return val.replace(/[\r\n]+/g, ' ').trim();
+}
+
+export function escapeHtml(str) {
+  if (!str || typeof str !== 'string') return '';
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
+ * Dispatches a formatted email through the configured provider:
+ * - SMTP (Zoho Mail, Gmail, Custom SMTP)
+ * - Resend API
+ */
+export async function sendDispatchEmail({
+  name,
+  email,
+  subject,
+  serviceNeeded,
+  budgetRange,
+  message,
+  recipient,
+}) {
+  const cleanName = sanitizeHeader(name).slice(0, 120);
+  const cleanEmail = sanitizeHeader(email).slice(0, 255);
+  const cleanSubject = sanitizeHeader(subject || serviceNeeded || 'General Inquiry').slice(0, 200);
+  const cleanService = sanitizeHeader(serviceNeeded).slice(0, 200);
+  const cleanBudget = sanitizeHeader(budgetRange).slice(0, 100);
+  const targetRecipient = sanitizeHeader(recipient || getContactRecipientEmail());
+
+  const emailSubject = `[Crezonices Inquiry] ${cleanSubject} — from ${cleanName}`;
+
+  const formattedDate = new Date().toLocaleString('en-US', {
+    dateStyle: 'full',
+    timeStyle: 'medium',
+    timeZone: 'UTC',
+  });
+
+  const htmlBody = `
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <title>${escapeHtml(emailSubject)}</title>
+    </head>
+    <body style="margin: 0; padding: 0; background-color: #070d14; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #f1f5f9;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color: #070d14; padding: 32px 16px;">
+        <tr>
+          <td align="center">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width: 600px; background: #0c1824; border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 12px; overflow: hidden; box-shadow: 0 20px 40px rgba(0,0,0,0.5);">
+              <!-- Brand Header -->
+              <tr>
+                <td style="padding: 28px 32px; background: linear-gradient(135deg, rgba(14, 165, 233, 0.2), rgba(2, 132, 199, 0.05)); border-bottom: 1px solid rgba(56, 189, 248, 0.2);">
+                  <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.15em; color: #38bdf8; font-weight: 700; margin-bottom: 4px;">Crezonices Electronic Dispatch</div>
+                  <h1 style="margin: 0; font-size: 20px; font-weight: 700; color: #ffffff;">New Website Inquiry Received</h1>
+                </td>
+              </tr>
+
+              <!-- Metadata Section -->
+              <tr>
+                <td style="padding: 28px 32px 16px 32px;">
+                  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size: 14px; border-collapse: collapse;">
+                    <tr>
+                      <td style="padding: 8px 0; color: #94a3b8; width: 130px; font-weight: 600;">From / Sender:</td>
+                      <td style="padding: 8px 0; color: #ffffff; font-weight: 700;">${escapeHtml(cleanName)}</td>
+                    </tr>
+                    <tr>
+                      <td style="padding: 8px 0; color: #94a3b8; font-weight: 600;">Visitor Email:</td>
+                      <td style="padding: 8px 0;"><a href="mailto:${escapeHtml(cleanEmail)}" style="color: #38bdf8; text-decoration: none; font-weight: 600;">${escapeHtml(cleanEmail)}</a></td>
+                    </tr>
+                    <tr>
+                      <td style="padding: 8px 0; color: #94a3b8; font-weight: 600;">Direct Reply-To:</td>
+                      <td style="padding: 8px 0; color: #34d399; font-weight: 600;">${escapeHtml(cleanEmail)} (Active)</td>
+                    </tr>
+                    <tr>
+                      <td style="padding: 8px 0; color: #94a3b8; font-weight: 600;">Subject Topic:</td>
+                      <td style="padding: 8px 0; color: #ffffff;">${escapeHtml(cleanSubject)}</td>
+                    </tr>
+                    ${cleanService ? `
+                    <tr>
+                      <td style="padding: 8px 0; color: #94a3b8; font-weight: 600;">Service Category:</td>
+                      <td style="padding: 8px 0; color: #cbd5e1;">${escapeHtml(cleanService)}</td>
+                    </tr>` : ''}
+                    ${cleanBudget ? `
+                    <tr>
+                      <td style="padding: 8px 0; color: #94a3b8; font-weight: 600;">Budget Range:</td>
+                      <td style="padding: 8px 0; color: #cbd5e1;">${escapeHtml(cleanBudget)}</td>
+                    </tr>` : ''}
+                    <tr>
+                      <td style="padding: 8px 0; color: #94a3b8; font-weight: 600;">Received At:</td>
+                      <td style="padding: 8px 0; color: #64748b; font-size: 12px;">${escapeHtml(formattedDate)} (UTC)</td>
+                    </tr>
+                  </table>
+                </td>
+              </tr>
+
+              <!-- Message Body Box -->
+              <tr>
+                <td style="padding: 0 32px 28px 32px;">
+                  <div style="background: rgba(2, 6, 23, 0.7); border: 1px solid rgba(148, 163, 184, 0.15); border-radius: 8px; padding: 20px; margin-top: 12px;">
+                    <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; color: #38bdf8; font-weight: 700; margin-bottom: 10px;">Message Body:</div>
+                    <p style="margin: 0; font-size: 14px; line-height: 1.7; color: #e2e8f0; white-space: pre-wrap;">${escapeHtml(message)}</p>
+                  </div>
+                </td>
+              </tr>
+
+              <!-- Action Button -->
+              <tr>
+                <td align="center" style="padding: 0 32px 28px 32px;">
+                  <a href="mailto:${escapeHtml(cleanEmail)}?subject=${encodeURIComponent('Re: ' + cleanSubject)}" style="display: inline-block; background: #0284c7; color: #ffffff; padding: 12px 28px; border-radius: 6px; text-decoration: none; font-weight: 700; font-size: 14px; letter-spacing: 0.02em;">Reply to ${escapeHtml(cleanName)}</a>
+                </td>
+              </tr>
+
+              <!-- Footer -->
+              <tr>
+                <td style="padding: 20px 32px; background: rgba(2, 6, 23, 0.5); border-top: 1px solid rgba(56, 189, 248, 0.1); text-align: center; font-size: 11px; color: #64748b;">
+                  This email was generated automatically by the official Crezonices contact transmission portal for <strong style="color: #94a3b8;">${escapeHtml(targetRecipient)}</strong>.
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+    </body>
+    </html>
+  `;
+
+  const textBody = [
+    `CREZONICES WEBSITE INQUIRY`,
+    `============================================================`,
+    `Sender:       ${cleanName}`,
+    `Email:        ${cleanEmail}`,
+    `Reply-To:     ${cleanEmail}`,
+    `Subject:      ${cleanSubject}`,
+    cleanService ? `Service:      ${cleanService}` : '',
+    cleanBudget ? `Budget:       ${cleanBudget}` : '',
+    `Received At:  ${formattedDate} (UTC)`,
+    `Target Inbox: ${targetRecipient}`,
+    `============================================================`,
+    `\nMESSAGE:\n`,
+    message,
+    `\n============================================================`,
+    `To reply directly to the sender, reply to this email or write to ${cleanEmail}.`,
+  ].filter(Boolean).join('\n');
+
+  // Check credentials
+  const resendApiKey = (process.env.RESEND_API_KEY || emailSecrets.RESEND_API_KEY || '').trim();
+  const smtpUser = (process.env.SMTP_USER || emailSecrets.SMTP_USER || '').trim();
+  const smtpPass = (process.env.SMTP_PASS || emailSecrets.SMTP_PASS || '').trim();
+
+  // Option 1: SMTP delivery (Zoho Mail, Gmail, custom SMTP)
+  if (smtpUser && smtpPass) {
+    const smtpHost = (process.env.SMTP_HOST || emailSecrets.SMTP_HOST || 'smtppro.zoho.in').trim();
+    const smtpPort = parseInt(process.env.SMTP_PORT || emailSecrets.SMTP_PORT || '465', 10);
+    const isSecure = (process.env.SMTP_SECURE || emailSecrets.SMTP_SECURE) === 'true' || smtpPort === 465;
+    const fromAddress = (process.env.EMAIL_FROM || emailSecrets.EMAIL_FROM || smtpUser).trim();
+
+    const transporter = nodemailer.createTransport({
+      host: smtpHost,
+      port: smtpPort,
+      secure: isSecure,
+      auth: { user: smtpUser, pass: smtpPass },
+    });
+
+    const info = await transporter.sendMail({
+      from: `Crezonices Inquiry Portal <${fromAddress}>`,
+      to: targetRecipient,
+      replyTo: `${cleanName} <${cleanEmail}>`,
+      subject: emailSubject,
+      html: htmlBody,
+      text: textBody,
+    });
+
+    return {
+      delivered: true,
+      provider: 'smtp',
+      messageId: info.messageId,
+      recipient: targetRecipient,
+    };
+  }
+
+  // Option 2: Resend API delivery
+  if (resendApiKey) {
+    const fromAddress = (
+      process.env.EMAIL_FROM ||
+      emailSecrets.EMAIL_FROM ||
+      'onboarding@resend.dev'
+    ).trim();
+
+    const resendPayload = {
+      from: `Crezonices Inquiry Portal <${fromAddress}>`,
+      to: [targetRecipient],
+      reply_to: cleanEmail,
+      subject: emailSubject,
+      html: htmlBody,
+      text: textBody,
+    };
+
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(resendPayload),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Resend delivery failed (HTTP ${res.status}): ${errText}`);
+    }
+
+    const resJson = await res.json();
+    return {
+      delivered: true,
+      provider: 'resend',
+      messageId: resJson.id,
+      recipient: targetRecipient,
+    };
+  }
+
+  // Option 3: Neither configured
+  return {
+    delivered: false,
+    unconfigured: true,
+    error:
+      'Email service credentials are not yet configured on the server. Please configure RESEND_API_KEY or SMTP credentials in your backend environment variables.',
+  };
+}
 
 /**
  * POST /api/email/send
- * Saves enquiry in Firestore and dispatches email via configured provider
+ * Validates inquiry, saves to Firestore audit, and dispatches actual email to hello@crezonices.in
  */
 app.post('/api/email/send', rateLimitEnquiries, async (req, res) => {
-  const { name, email, subject, message, serviceNeeded, budgetRange, _hp } = req.body;
+  const { name, email, subject, message, description, serviceNeeded, budgetRange, _hp } = req.body;
 
-  // Bot honeypot check
+  // Bot honeypot check: reject bots silently
   if (_hp) {
-    return res.status(200).json({ success: true, message: 'Message logged.' });
+    return res.status(200).json({ success: true, emailSent: true, message: 'Message logged.' });
   }
 
   // Validate fields
-  if (!name || !email || !message) {
-    return res.status(400).json({ error: 'Name, email, and message are required.' });
-  }
+  const cleanName = (name || '').trim();
+  const cleanEmail = (email || '').trim();
+  const cleanMsg = (message || description || '').trim();
 
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!emailRegex.test(email)) {
-    return res.status(400).json({ error: 'Please enter a valid email address.' });
-  }
-
-  try {
-    // 1. Fetch official recipient email from siteSettings/contact
-    let recipientEmail = 'crezonices@gmail.com';
-    const settingsDoc = await db.collection('siteSettings').doc('contact').get();
-    if (settingsDoc.exists && settingsDoc.data().email) {
-      recipientEmail = settingsDoc.data().email;
-    }
-
-    // 2. Save enquiry in Firestore
-    const enquiryRef = await db.collection('enquiries').add({
-      name: name.trim().slice(0, 120),
-      email: email.trim().slice(0, 255),
-      serviceNeeded: (serviceNeeded || subject || 'General Consultation').trim().slice(0, 200),
-      budgetRange: (budgetRange || 'Not specified').trim().slice(0, 100),
-      message: message.trim().slice(0, 5000),
-      status: 'new',
-      emailDeliveryStatus: 'pending',
-      createdAt: FieldValue.serverTimestamp(),
+  if (!cleanName || !cleanEmail || !cleanMsg) {
+    return res.status(400).json({
+      success: false,
+      error: 'Full name, email address, and message are required fields.',
     });
+  }
 
-    // 3. Attempt email delivery via Resend API if configured
-    const resendApiKey = process.env.RESEND_API_KEY || emailSecrets.RESEND_API_KEY;
-    let emailSent = false;
-    let deliveryNote = '';
+  // Strict email format check and header injection prevention
+  const emailRegex = /^[^\s@\r\n]+@[^\s@\r\n]+\.[^\s@\r\n]+$/;
+  if (!emailRegex.test(cleanEmail)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Please enter a valid email address.',
+    });
+  }
 
-    if (resendApiKey) {
-      try {
-        const fromAddress =
-          process.env.EMAIL_FROM || emailSecrets.EMAIL_FROM || 'inquiries@crezonices.com';
-
-        const emailPayload = {
-          from: `Crezonices Inquiry Desk <${fromAddress}>`,
-          to: [recipientEmail],
-          reply_to: email,
-          subject: `[Crezonices Inquiry] ${subject || serviceNeeded || 'New Client Message'} from ${name}`,
-          html: `
-            <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; background: #0A131C; color: #f1f5f9; border-radius: 8px;">
-              <h2 style="color: #38bdf8; margin-top: 0;">New Transmission Received</h2>
-              <table style="width: 100%; border-collapse: collapse; margin: 16px 0;">
-                <tr><td style="padding: 8px; color: #94a3b8; width: 140px;">Name:</td><td style="padding: 8px; font-weight: bold;">${name}</td></tr>
-                <tr><td style="padding: 8px; color: #94a3b8;">Email:</td><td style="padding: 8px;"><a href="mailto:${email}" style="color: #38bdf8;">${email}</a></td></tr>
-                <tr><td style="padding: 8px; color: #94a3b8;">Service:</td><td style="padding: 8px;">${serviceNeeded || subject || 'General'}</td></tr>
-                <tr><td style="padding: 8px; color: #94a3b8;">Budget:</td><td style="padding: 8px;">${budgetRange || 'Not specified'}</td></tr>
-              </table>
-              <div style="background: rgba(255,255,255,0.05); padding: 16px; border-radius: 6px; margin-top: 16px;">
-                <h4 style="margin: 0 0 8px 0; color: #38bdf8;">Message:</h4>
-                <p style="white-space: pre-wrap; margin: 0; line-height: 1.6;">${message}</p>
-              </div>
-              <p style="font-size: 11px; color: #64748b; margin-top: 24px;">Enquiry ID: ${enquiryRef.id} · Logged securely to Crezonices Firestore</p>
-            </div>
-          `,
-        };
-
-        const resendRes = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${resendApiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(emailPayload),
-        });
-
-        if (resendRes.ok) {
-          emailSent = true;
-          deliveryNote = 'Delivered to inbox via Resend';
-        } else {
-          const resendErr = await resendRes.text();
-          deliveryNote = `Resend delivery failed: ${resendErr}`;
-        }
-      } catch (e) {
-        deliveryNote = `Email transport error: ${e.message}`;
+  // Determine recipient email (default hello@crezonices.in, or siteSettings doc, or env var)
+  let recipientEmail = getContactRecipientEmail();
+  if (adminCredential) {
+    try {
+      const settingsDoc = await db.collection('siteSettings').doc('contact').get();
+      if (settingsDoc.exists && settingsDoc.data().email) {
+        recipientEmail = settingsDoc.data().email.trim();
       }
-    } else {
-      deliveryNote =
-        'Enquiry saved to Firestore. (Email provider credentials pending in .credentials/email.secret)';
-    }
-
-    // Update status in Firestore
-    await enquiryRef.update({
-      emailDeliveryStatus: emailSent ? 'delivered' : 'logged_pending_config',
-      emailDeliveryNote: deliveryNote,
-    });
-
-    res.json({
-      success: true,
-      enquiryId: enquiryRef.id,
-      emailSent,
-      message: emailSent
-        ? 'Thank you! Your message was delivered to our team.'
-        : 'Thank you! Your inquiry was logged securely into our engineering queue.',
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+    } catch {}
   }
+
+  // 1. Dispatch email
+  let deliveryResult;
+  try {
+    deliveryResult = await sendDispatchEmail({
+      name: cleanName,
+      email: cleanEmail,
+      subject: subject || serviceNeeded,
+      serviceNeeded,
+      budgetRange,
+      message: cleanMsg,
+      recipient: recipientEmail,
+    });
+  } catch (deliveryErr) {
+    deliveryResult = { delivered: false, error: deliveryErr.message };
+  }
+
+  // 2. Persist audit trail in Firestore (if initialized)
+  let enquiryId = null;
+  if (adminCredential) {
+    try {
+      const enquiryRef = await db.collection('enquiries').add({
+        name: cleanName.slice(0, 120),
+        email: cleanEmail.slice(0, 255),
+        serviceNeeded: (serviceNeeded || subject || 'General Inquiry').slice(0, 200),
+        budgetRange: (budgetRange || 'Not specified').slice(0, 100),
+        message: cleanMsg.slice(0, 10000),
+        recipient: recipientEmail,
+        status: deliveryResult.delivered ? 'delivered' : 'delivery_failed',
+        emailDeliveryStatus: deliveryResult.delivered ? 'delivered' : 'failed',
+        emailDeliveryProvider: deliveryResult.provider || null,
+        emailDeliveryError: deliveryResult.delivered ? null : deliveryResult.error,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+      enquiryId = enquiryRef.id;
+    } catch (dbErr) {
+      console.warn('[Crezonices Backend] Failed to save enquiry audit to Firestore:', dbErr.message);
+    }
+  }
+
+  // 3. Respond appropriately: Never pretend success if email delivery failed
+  if (deliveryResult.delivered) {
+    return res.json({
+      success: true,
+      emailSent: true,
+      enquiryId,
+      message: "Your message has been sent successfully. We'll get back to you soon.",
+    });
+  }
+
+  // If email was not delivered:
+  const statusCode = deliveryResult.unconfigured ? 503 : 502;
+  return res.status(statusCode).json({
+    success: false,
+    emailSent: false,
+    enquiryId,
+    error: deliveryResult.unconfigured
+      ? `The message transmission service is pending provider configuration. Please reach our engineering desk directly at ${recipientEmail}.`
+      : `Failed to deliver message to our inbox: ${deliveryResult.error || 'Mail gateway error'}. Please try again or email us directly at ${recipientEmail}.`,
+  });
 });
 
 // Health check

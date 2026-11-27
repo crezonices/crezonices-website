@@ -33,7 +33,7 @@ describe('Crezonices Brand & Content Integrity', () => {
   });
 
   it('maintains valid official email without placeholder text', () => {
-    expect(company.email).toBe('crezonices@gmail.com');
+    expect(company.email).toBe('hello@crezonices.in');
   });
 
   it('has valid projects with slugs and categories', () => {

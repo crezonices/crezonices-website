@@ -29,6 +29,7 @@
     "lucide-react": "^1.72.0",
     "motion": "^14.14.0",
     "multer": "^2.5.0",
+    "nodemailer": "^10.6.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.13.1",
@@ -43,6 +44,7 @@
     "@types/express": "^5.0.6",
     "@types/multer": "^2.3.0",
     "@types/node": "^26.6.6",
+    "@types/nodemailer": "^8.0.2",
     "jsdom": "^31.0.1",
     "tailwindcss": "^4.3.5",
     "vitest": "^5.1.0"
