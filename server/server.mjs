@@ -165,13 +165,23 @@ export function parseServiceAccountKey(rawInput) {
   return null;
 }
 
+function withTimeout(promise, ms = 3000) {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Operation timed out')), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
 let adminCredential = null;
+let hasServiceAccountKey = false;
 
 // 1. Check for FIREBASE_SERVICE_ACCOUNT_KEY env var (Render / Cloud deployment)
 if (process.env.FIREBASE_SERVICE_ACCOUNT_KEY) {
   const saObj = parseServiceAccountKey(process.env.FIREBASE_SERVICE_ACCOUNT_KEY);
   if (saObj) {
     adminCredential = cert(saObj);
+    hasServiceAccountKey = true;
   } else {
     console.warn(
       '[Crezonices Backend] FIREBASE_SERVICE_ACCOUNT_KEY is present but could not be parsed into a valid service account JSON object. Expected raw JSON or base64 JSON.'
@@ -186,16 +196,18 @@ if (!adminCredential && fs.existsSync(localSaPath)) {
     const saObj = JSON.parse(fs.readFileSync(localSaPath, 'utf-8'));
     if (saObj && saObj.project_id && saObj.private_key) {
       adminCredential = cert(saObj);
+      hasServiceAccountKey = true;
     }
   } catch {
     console.warn('[Crezonices Backend] Warning reading local service-account.json');
   }
 }
 
-// 3. Fallback to Google Application Default Credentials
-if (!adminCredential) {
+// 3. Fallback to Google Application Default Credentials ONLY in GCP / Cloud Run environment
+if (!adminCredential && (process.env.K_SERVICE || process.env.FUNCTION_NAME || process.env.GOOGLE_APPLICATION_CREDENTIALS)) {
   try {
     adminCredential = applicationDefault();
+    hasServiceAccountKey = true;
   } catch {
     // ADC not available in plain dev environment
   }
@@ -224,10 +236,10 @@ function createOAuthClient() {
 }
 
 async function getStoredTokens() {
-  // 1. Check Firestore systemConfig collection (only if Firebase Admin credentials are initialized)
-  if (adminCredential) {
+  // 1. Check Firestore systemConfig collection (only if Firebase service account credentials are validly loaded)
+  if (hasServiceAccountKey) {
     try {
-      const snap = await db.collection('systemConfig').doc('googleDriveTokens').get();
+      const snap = await withTimeout(db.collection('systemConfig').doc('googleDriveTokens').get(), 3000);
       if (snap.exists) {
         const data = snap.data();
         if (data && (data.refresh_token || data.access_token)) {
@@ -255,10 +267,10 @@ async function saveTokens(tokens) {
   const existing = (await getStoredTokens()) || {};
   const merged = { ...existing, ...tokens, updatedAt: new Date().toISOString() };
 
-  // 1. Persist to Firestore for cloud/serverless persistence (only if Firebase Admin credentials are initialized)
-  if (adminCredential) {
+  // 1. Persist to Firestore for cloud/serverless persistence (only if Firebase service account credentials are validly loaded)
+  if (hasServiceAccountKey) {
     try {
-      await db.collection('systemConfig').doc('googleDriveTokens').set(merged, { merge: true });
+      await withTimeout(db.collection('systemConfig').doc('googleDriveTokens').set(merged, { merge: true }), 3000);
     } catch (err) {
       console.warn('[Crezonices Backend] Failed to write tokens to Firestore:', err.message);
     }
@@ -701,7 +713,7 @@ app.get('/api/auth/google/status', async (req, res) => {
     clientIdConfigured: !!GOOGLE_CLIENT_ID && !!GOOGLE_CLIENT_SECRET,
     redirectUri: REDIRECT_URI || null,
     redirectUriConfigured: Boolean(REDIRECT_URI),
-    firebaseAdminConfigured: !!adminCredential,
+    firebaseAdminConfigured: hasServiceAccountKey,
     isProduction: IS_PRODUCTION,
     error: testError,
   });
@@ -1216,9 +1228,9 @@ app.post('/api/email/send', rateLimitEnquiries, async (req, res) => {
 
   // Determine recipient email (default hello@crezonices.in, or siteSettings doc, or env var)
   let recipientEmail = getContactRecipientEmail();
-  if (adminCredential) {
+  if (hasServiceAccountKey) {
     try {
-      const settingsDoc = await db.collection('siteSettings').doc('contact').get();
+      const settingsDoc = await withTimeout(db.collection('siteSettings').doc('contact').get(), 3000);
       if (settingsDoc.exists && settingsDoc.data().email) {
         recipientEmail = settingsDoc.data().email.trim();
       }
@@ -1243,21 +1255,24 @@ app.post('/api/email/send', rateLimitEnquiries, async (req, res) => {
 
   // 2. Persist audit trail in Firestore (if initialized)
   let enquiryId = null;
-  if (adminCredential) {
+  if (hasServiceAccountKey) {
     try {
-      const enquiryRef = await db.collection('enquiries').add({
-        name: cleanName.slice(0, 120),
-        email: cleanEmail.slice(0, 255),
-        serviceNeeded: (serviceNeeded || subject || 'General Inquiry').slice(0, 200),
-        budgetRange: (budgetRange || 'Not specified').slice(0, 100),
-        message: cleanMsg.slice(0, 10000),
-        recipient: recipientEmail,
-        status: deliveryResult.delivered ? 'delivered' : 'delivery_failed',
-        emailDeliveryStatus: deliveryResult.delivered ? 'delivered' : 'failed',
-        emailDeliveryProvider: deliveryResult.provider || null,
-        emailDeliveryError: deliveryResult.delivered ? null : deliveryResult.error,
-        createdAt: FieldValue.serverTimestamp(),
-      });
+      const enquiryRef = await withTimeout(
+        db.collection('enquiries').add({
+          name: cleanName.slice(0, 120),
+          email: cleanEmail.slice(0, 255),
+          serviceNeeded: (serviceNeeded || subject || 'General Inquiry').slice(0, 200),
+          budgetRange: (budgetRange || 'Not specified').slice(0, 100),
+          message: cleanMsg.slice(0, 10000),
+          recipient: recipientEmail,
+          status: deliveryResult.delivered ? 'delivered' : 'delivery_failed',
+          emailDeliveryStatus: deliveryResult.delivered ? 'delivered' : 'failed',
+          emailDeliveryProvider: deliveryResult.provider || null,
+          emailDeliveryError: deliveryResult.delivered ? null : deliveryResult.error,
+          createdAt: FieldValue.serverTimestamp(),
+        }),
+        3000
+      );
       enquiryId = enquiryRef.id;
     } catch (dbErr) {
       console.warn('[Crezonices Backend] Failed to save enquiry audit to Firestore:', dbErr.message);
